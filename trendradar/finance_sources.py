@@ -17,6 +17,7 @@ US_BOND = "https://home.treasury.gov/resource-center/data-chart-center/interest-
 US_BOND_PAGE = "https://home.treasury.gov/policy-issues/financing-the-government/interest-rate-statistics"
 BRENT = "https://www.eia.gov/dnav/pet/hist/RBRTED.htm"
 WTI = "https://www.eia.gov/dnav/pet/hist/RWTCD.htm"
+_FRED_OIL = {BRENT: "DCOILBRENTEU", WTI: "DCOILWTICO"}
 CNINFO = "https://www.cninfo.com.cn"
 _HEADERS = {"User-Agent": "TrendRadar/2.0 (public data reader)"}
 _ANNOUNCEMENT = re.compile(
@@ -121,6 +122,51 @@ def oil_prices(url, today):
             if value is not None and day <= today:
                 observations.append((day, value))
     return observations
+
+
+def _fred_oil_prices(series, today):
+    """读取 FRED 转发的同一 EIA 日度现货序列，不混用期货或其他品种。"""
+    start = today - timedelta(days=45)
+    data = get_text("https://fred.stlouisfed.org/graph/fredgraph.csv", {
+        "id": series, "cosd": start.isoformat(),
+    })
+    rows = csv.DictReader(StringIO(data))
+    if rows.fieldnames != ["observation_date", series]:
+        raise ValueError("FRED 原油序列不匹配")
+    observations = []
+    for row in rows:
+        value = decimal_value(row.get(series))
+        if value is None:
+            continue
+        day = date.fromisoformat(row["observation_date"])
+        if start <= day <= today:
+            observations.append((day, value))
+    return observations
+
+
+def oil_snapshot(url, today):
+    """返回可核验的来源链接和同一来源的观测值。日期相同时保留 EIA。"""
+    series = _FRED_OIL[url]
+    try:
+        rows = oil_prices(url, today)
+    except (OSError, ValueError) as exc:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        print(f"[原油] {series} EIA 页面不可用（{status or type(exc).__name__}），转查 FRED")
+        rows = []
+    latest = max((d for d, _ in rows), default=date.min)
+    if (today - latest).days >= 3:
+        try:
+            backup = _fred_oil_prices(series, today)
+            backup_day = max((d for d, _ in backup), default=date.min)
+            if backup_day > latest:
+                print(f"[原油] {series} 采用 FRED 转发的 EIA 现货数据，报价日 {backup_day}")
+                return f"https://fred.stlouisfed.org/series/{series}", backup
+        except (OSError, ValueError, TypeError, csv.Error) as exc:
+            print(f"[原油] {series} FRED 查询失败（{type(exc).__name__}）")
+    if not rows:
+        raise ValueError("EIA 与 FRED 均无有效报价")
+    print(f"[原油] {series} 采用 EIA 现货数据，报价日 {latest}")
+    return url, rows
 
 
 def quote_item(name, url, today, observations, *, yield_rate=False):

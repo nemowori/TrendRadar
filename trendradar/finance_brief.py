@@ -13,7 +13,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from .economic_calendar import FOMC_SCHEDULE, NBS_SCHEDULE, fed_calendar, nbs_calendar
 from .finance_sources import (
     BRENT, CN_BOND, US_BOND_PAGE, WTI,
-    china_yields, dividend_announcements, oil_prices, quote_item, us_yields, watchlist_announcements,
+    china_yields, dividend_announcements, oil_snapshot, quote_item, us_yields, watchlist_announcements,
 )
 
 
@@ -151,8 +151,8 @@ def finance_sections(now, period, watchlist, history, *, include_dividends=False
     quotes = (
         ("中国10年期国债收益率", CN_BOND, china_yields, True),
         ("美国10年期国债收益率", US_BOND_PAGE, us_yields, True),
-        ("布伦特原油现货", BRENT, lambda day: oil_prices(BRENT, day), False),
-        ("WTI 原油现货", WTI, lambda day: oil_prices(WTI, day), False),
+        ("布伦特原油现货", BRENT, lambda day: oil_snapshot(BRENT, day), False),
+        ("WTI 原油现货", WTI, lambda day: oil_snapshot(WTI, day), False),
     )
     with ThreadPoolExecutor(max_workers=8) as executor:
         quote_jobs = [executor.submit(fetch, today) for _, _, fetch, _ in quotes]
@@ -163,7 +163,8 @@ def finance_sections(now, period, watchlist, history, *, include_dividends=False
         macro = []
         for (name, url, _, is_yield), future in zip(quotes, quote_jobs):
             try:
-                macro.append(quote_item(name, url, today, future.result(), yield_rate=is_yield))
+                source, rows = (url, future.result()) if is_yield else future.result()
+                macro.append(quote_item(name, source, today, rows, yield_rate=is_yield))
             except (OSError, ValueError, KeyError, TypeError) as error:
                 print(f"[宏观行情] {name}查询失败：{type(error).__name__}")
                 macro.append({"title": f"{name} 日度数据暂缺", "url": url})

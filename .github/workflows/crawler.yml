@@ -128,6 +128,29 @@ jobs:
           uv run python -m unittest discover -s tests -p test_dingtalk_batches.py
           uv run python -m unittest discover -s tests -p test_web_search.py
 
+      - name: Verify dated oil quotes without sending
+        if: github.event_name == 'workflow_dispatch' && inputs.check_only
+        env:
+          LITELLM_LOCAL_MODEL_COST_MAP: "True"
+        run: |
+          uv run python - <<'PY'
+          from datetime import datetime
+          from zoneinfo import ZoneInfo
+          from trendradar.core import load_config
+          from trendradar.finance_brief import BriefHistory, finance_sections
+          now = datetime.now(ZoneInfo("Asia/Shanghai"))
+          settings = load_config()["FINANCE_BRIEF"]
+          sections = finance_sections(
+              now, "after_market", settings["watchlist"], BriefHistory(now.date()),
+              include_dividends=settings.get("dividend_announcements", False),
+          )
+          macro = next(section["items"] for section in sections if section["id"] == "macro-quotes")
+          for item in macro:
+              print(item["title"])
+          for name in ("布伦特原油现货", "WTI 原油现货"):
+              assert any(item["title"].startswith(name) and "美元/桶" in item["title"] for item in macro), name
+          PY
+
       - name: Check scheduled delivery
         id: delivery
         env:

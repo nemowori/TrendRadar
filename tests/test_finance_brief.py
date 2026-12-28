@@ -10,7 +10,7 @@ with patch.dict(os.environ, {"LITELLM_LOCAL_MODEL_COST_MAP": "True"}):
     from trendradar.__main__ import NewsAnalyzer
     from trendradar.economic_calendar import _fed_range, _fed_release_time, nbs_calendar
     from trendradar.finance_brief import BriefHistory
-    from trendradar.finance_sources import dividend_announcements, oil_prices, quote_item
+    from trendradar.finance_sources import BRENT, WTI, dividend_announcements, oil_prices, oil_snapshot, quote_item
 
 
 TODAY = date(2026, 11, 10)
@@ -121,6 +121,35 @@ class FinanceSourceTests(unittest.TestCase):
         item = quote_item("WTI", "https://example.com", TODAY, rows)
         self.assertIn("2026-11-04", item["title"])
         self.assertIn("-0.42 美元/桶", item["title"])
+
+    def test_fred_backup_only_returns_finite_dated_prices_for_requested_grade(self):
+        data = "observation_date,DCOILBRENTEU\n2026-11-03,80\n2026-11-04,81.25\n2026-11-05,.\n2026-11-06,NaN\n2026-11-11,95\n"
+        with patch("trendradar.finance_sources.get_text", side_effect=[OSError(), data]):
+            source, rows = oil_snapshot(BRENT, TODAY)
+        self.assertEqual(source, "https://fred.stlouisfed.org/series/DCOILBRENTEU")
+        item = quote_item("布伦特", source, TODAY, rows)
+        self.assertIn("81.25 美元/桶", item["title"])
+        self.assertIn("距今 6 天", item["title"])
+        self.assertIn("+1.25 美元/桶", item["title"])
+        with patch("trendradar.finance_sources.get_text", side_effect=[OSError(), data]):
+            with self.assertRaises(ValueError):
+                oil_snapshot(WTI, TODAY)
+
+    def test_oil_uses_newer_source_and_keeps_eia_when_backup_fails(self):
+        old = [(date(2026, 11, 3), Decimal("72"))]
+        data = "observation_date,DCOILWTICO\n2026-11-05,73.5\n"
+        with patch("trendradar.finance_sources.oil_prices", return_value=old):
+            with patch("trendradar.finance_sources.get_text", return_value=data):
+                link, rows = oil_snapshot(WTI, TODAY)
+                self.assertTrue(link.endswith("/DCOILWTICO"))
+                self.assertEqual(rows, [(date(2026, 11, 5), Decimal("73.5"))])
+            with patch("trendradar.finance_sources.get_text", side_effect=OSError()):
+                self.assertEqual(oil_snapshot(WTI, TODAY), (WTI, old))
+        recent = [(TODAY, Decimal("75"))]
+        with patch("trendradar.finance_sources.oil_prices", return_value=recent):
+            with patch("trendradar.finance_sources.get_text") as backup:
+                self.assertEqual(oil_snapshot(WTI, TODAY), (WTI, recent))
+                backup.assert_not_called()
 
     def test_yield_changes_use_basis_points(self):
         item = quote_item("中债", "https://example.com", TODAY, [
