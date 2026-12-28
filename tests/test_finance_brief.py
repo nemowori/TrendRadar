@@ -131,7 +131,21 @@ class FinanceSourceTests(unittest.TestCase):
         self.assertIn("81.25 美元/桶", item["title"])
         self.assertIn("距今 6 天", item["title"])
         self.assertIn("+1.25 美元/桶", item["title"])
-        with patch("trendradar.finance_sources.get_text", side_effect=[OSError(), data]):
+        with patch("trendradar.finance_sources.get_text", side_effect=[OSError(), data, OSError()]):
+            with self.assertRaises(ValueError):
+                oil_snapshot(WTI, TODAY)
+
+    def test_oil_mirror_only_used_when_official_data_unavailable(self):
+        data = "Date,Price\n2026-11-03,45.6\n2026-11-04,43.2\n"
+        for product, grade in ((BRENT, "brent"), (WTI, "wti")):
+            with patch("trendradar.finance_sources.get_text", side_effect=[OSError(), TimeoutError(), data]) as get:
+                link, rows = oil_snapshot(product, TODAY)
+                self.assertTrue(get.call_args.args[0].endswith(f"/{grade}-daily.csv"))
+                self.assertTrue(link.endswith(f"/{grade}-daily.csv"))
+                item = quote_item(grade, link, TODAY, rows)
+                self.assertIn("43.20 美元/桶", item["title"])
+                self.assertIn("EIA 历史镜像", item["title"])
+        with patch("trendradar.finance_sources.get_text", side_effect=[OSError(), OSError(), "Date,Price\n2025-11-04,98\n"]):
             with self.assertRaises(ValueError):
                 oil_snapshot(WTI, TODAY)
 

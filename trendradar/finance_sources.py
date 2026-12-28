@@ -18,6 +18,7 @@ US_BOND_PAGE = "https://home.treasury.gov/policy-issues/financing-the-government
 BRENT = "https://www.eia.gov/dnav/pet/hist/RBRTED.htm"
 WTI = "https://www.eia.gov/dnav/pet/hist/RWTCD.htm"
 _FRED_OIL = {BRENT: "DCOILBRENTEU", WTI: "DCOILWTICO"}
+_OIL_FILES = {BRENT: "brent-daily.csv", WTI: "wti-daily.csv"}
 CNINFO = "https://www.cninfo.com.cn"
 _HEADERS = {"User-Agent": "TrendRadar/2.0 (public data reader)"}
 _ANNOUNCEMENT = re.compile(
@@ -27,8 +28,8 @@ _ANNOUNCEMENT = re.compile(
 )
 
 
-def get_text(url, params=None):
-    response = requests.get(url, params=params, headers=_HEADERS, timeout=8)
+def get_text(url, params=None, *, timeout=8):
+    response = requests.get(url, params=params, headers=_HEADERS, timeout=timeout)
     response.raise_for_status()
     return response.content.decode("utf-8-sig")
 
@@ -124,23 +125,21 @@ def oil_prices(url, today):
     return observations
 
 
-def _fred_oil_prices(series, today):
-    """读取 FRED 转发的同一 EIA 日度现货序列，不混用期货或其他品种。"""
-    start = today - timedelta(days=45)
-    data = get_text("https://fred.stlouisfed.org/graph/fredgraph.csv", {
-        "id": series, "cosd": start.isoformat(),
-    })
+def _oil_csv_prices(data, date_key, price_key, today):
+    start = today - timedelta(days=14)
     rows = csv.DictReader(StringIO(data))
-    if rows.fieldnames != ["observation_date", series]:
-        raise ValueError("FRED 原油序列不匹配")
+    if rows.fieldnames != [date_key, price_key]:
+        raise ValueError("原油序列不匹配")
     observations = []
     for row in rows:
-        value = decimal_value(row.get(series))
+        value = decimal_value(row.get(price_key))
         if value is None:
             continue
-        day = date.fromisoformat(row["observation_date"])
+        day = date.fromisoformat(row[date_key])
         if start <= day <= today:
             observations.append((day, value))
+    if not observations:
+        raise ValueError("无近期有效日度数据")
     return observations
 
 
@@ -151,20 +150,30 @@ def oil_snapshot(url, today):
         rows = oil_prices(url, today)
     except (OSError, ValueError) as exc:
         status = getattr(getattr(exc, "response", None), "status_code", None)
-        print(f"[原油] {series} EIA 页面不可用（{status or type(exc).__name__}），转查 FRED")
+        print(f"[原油] {series} EIA 页面不可用（{status or type(exc).__name__}），转查备用源")
         rows = []
     latest = max((d for d, _ in rows), default=date.min)
     if (today - latest).days >= 3:
-        try:
-            backup = _fred_oil_prices(series, today)
-            backup_day = max((d for d, _ in backup), default=date.min)
-            if backup_day > latest:
-                print(f"[原油] {series} 采用 FRED 转发的 EIA 现货数据，报价日 {backup_day}")
-                return f"https://fred.stlouisfed.org/series/{series}", backup
-        except (OSError, ValueError, TypeError, csv.Error) as exc:
-            print(f"[原油] {series} FRED 查询失败（{type(exc).__name__}）")
+        # 固定下载地址有利于命中缓存。优先官方数据，第三方镜像仅作最后补充。
+        filename = _OIL_FILES[url]
+        sources = [
+            ("FRED", f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series}",
+             f"https://fred.stlouisfed.org/series/{series}", "observation_date", series),
+            ("DataHub 镜像", f"https://raw.githubusercontent.com/datasets/oil-prices/main/data/{filename}",
+             f"https://github.com/datasets/oil-prices/blob/main/data/{filename}", "Date", "Price"),
+        ]
+        for name, download, link, date_key, price_key in sources:
+            try:
+                backup = _oil_csv_prices(get_text(download, timeout=12), date_key, price_key, today)
+                backup_day = max(d for d, _ in backup)
+                if backup_day > latest:
+                    print(f"[原油] {series} 采用 {name} 转发的 EIA 现货数据，报价日 {backup_day}")
+                    return link, backup
+                break
+            except (OSError, ValueError, TypeError, csv.Error) as exc:
+                print(f"[原油] {series} {name} 查询失败（{type(exc).__name__}）")
     if not rows:
-        raise ValueError("EIA 与 FRED 均无有效报价")
+        raise ValueError("没有有效日度现货报价")
     print(f"[原油] {series} 采用 EIA 现货数据，报价日 {latest}")
     return url, rows
 
@@ -182,7 +191,8 @@ def quote_item(name, url, today, observations, *, yield_rate=False):
         delta = f"，较 {rows[1][0]} {value - rows[1][1]:+.2f} 美元/桶" if len(rows) > 1 else ""
     age = (today - day).days
     age_hint = f"，距今 {age} 天" if age >= 3 else ""
-    return {"title": f"{name} {label}（{day}，日度{delta}{age_hint}）", "url": url}
+    mirror = "，EIA 历史镜像" if url.startswith("https://github.com/datasets/oil-prices/") else ""
+    return {"title": f"{name} {label}（{day}，日度{delta}{age_hint}{mirror}）", "url": url}
 
 
 def _cninfo_rows(start, today, **filters):
