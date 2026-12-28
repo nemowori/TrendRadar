@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Dict, Any, Optional
 
 import yaml
+from dotenv import load_dotenv
 
 from .config import parse_multi_account_config, validate_paired_configs
 from trendradar.utils.time import DEFAULT_TIMEZONE
@@ -547,6 +548,8 @@ def _load_webhook_config(config_data: Dict) -> Dict:
         "EMAIL_TO": _get_env_str("EMAIL_TO") or email.get("to", ""),
         "EMAIL_SMTP_SERVER": _get_env_str("EMAIL_SMTP_SERVER") or email.get("smtp_server", ""),
         "EMAIL_SMTP_PORT": _get_env_str("EMAIL_SMTP_PORT") or email.get("smtp_port", ""),
+        "EMAIL_SMTP_USERNAME": _get_env_str("EMAIL_SMTP_USERNAME") or str(email.get("smtp_username") or "").strip(),
+        "EMAIL_REPLY_TO": _get_env_str("EMAIL_REPLY_TO") or str(email.get("reply_to") or "").strip(),
         # ntfy
         "NTFY_SERVER_URL": _get_env_str("NTFY_SERVER_URL") or ntfy.get("server_url") or "https://ntfy.sh",
         "NTFY_TOPIC": _get_env_str("NTFY_TOPIC") or ntfy.get("topic", ""),
@@ -643,6 +646,12 @@ def _print_notification_sources(config: Dict) -> None:
         print("未配置任何通知渠道")
 
 
+def load_default_config_path() -> str:
+    """在解析 CONFIG_PATH 前加载当前项目的 .env，保留进程中已有的变量。"""
+    load_dotenv(".env", override=False)
+    return os.environ.get("CONFIG_PATH", "config/config.yaml")
+
+
 def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
     """
     加载配置文件
@@ -657,7 +666,7 @@ def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
         FileNotFoundError: 配置文件不存在
     """
     if config_path is None:
-        config_path = os.environ.get("CONFIG_PATH", "config/config.yaml")
+        config_path = load_default_config_path()
 
     if not Path(config_path).exists():
         raise FileNotFoundError(f"配置文件 {config_path} 不存在")

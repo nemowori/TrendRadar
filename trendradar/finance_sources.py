@@ -21,7 +21,8 @@ CNINFO = "https://www.cninfo.com.cn"
 _HEADERS = {"User-Agent": "TrendRadar/2.0 (public data reader)"}
 _ANNOUNCEMENT = re.compile(
     r"年度报告|半年度报告|季度报告|业绩预告|业绩快报|业绩修正|重大合同|重大订单|中标|"
-    r"日常经营合同|问询函|关注函|监管函|警示函|立案|行政处罚|利润分配|现金分红|股份回购|回购公司股份"
+    r"日常经营合同|问询函|关注函|监管函|警示函|立案|行政处罚|利润分配|现金分红|股份回购|回购公司股份|"
+    r"权益分派|股东回报规划|特别分红|分红派息|增持计划|减持计划"
 )
 
 
@@ -133,7 +134,59 @@ def quote_item(name, url, today, observations, *, yield_rate=False):
     else:
         label = f"{value:.2f} 美元/桶"
         delta = f"，较 {rows[1][0]} {value - rows[1][1]:+.2f} 美元/桶" if len(rows) > 1 else ""
-    return {"title": f"{name} {label}（{day}，日度{delta}）", "url": url}
+    age = (today - day).days
+    age_hint = f"，距今 {age} 天" if age >= 3 else ""
+    return {"title": f"{name} {label}（{day}，日度{delta}{age_hint}）", "url": url}
+
+
+def _cninfo_rows(start, today, **filters):
+    response = requests.post(
+        f"{CNINFO}/new/hisAnnouncement/query",
+        headers={**_HEADERS, "Referer": f"{CNINFO}/new/index"},
+        data={
+            "pageNum": 1, "pageSize": 50, "tabName": "fulltext",
+            "seDate": f"{start}~{today}", "isHLtitle": "false", **filters,
+        },
+        timeout=8,
+    )
+    response.raise_for_status()
+    payload = response.json()
+    if not isinstance(payload, dict) or "announcements" not in payload:
+        raise ValueError("巨潮资讯未返回公告列表")
+    for row in payload["announcements"] or []:
+        if not isinstance(row, dict):
+            continue
+        attachment = re.fullmatch(
+            r"finalpage/(\d{4}-\d{2}-\d{2})/\d+\.pdf", row.get("adjunctUrl") or "", re.I
+        )
+        if not attachment:
+            continue
+        day = date.fromisoformat(attachment[1])
+        if start <= day <= today:
+            yield day, row, urljoin("https://static.cninfo.com.cn/", attachment[0])
+
+
+def dividend_announcements(today):
+    """从巨潮直接补充沪深 A 股公告，标题只证明公告主题与披露阶段。"""
+    rows = {}
+    start = today - timedelta(days=2)
+    for keyword in ("权益分派实施", "利润分配预案"):
+        for day, row, url in _cninfo_rows(start, today, column="szse", searchkey=keyword):
+            code = str(row.get("secCode") or "")
+            title = plain_text(row.get("announcementTitle") or "")
+            name = plain_text(row.get("secName") or "")
+            if not re.fullmatch(r"(?:60|68|00|30)\d{4}", code) or not name or keyword not in title:
+                continue
+            if re.search(r"不进行利润分配|取消|终止|更正|调整|变更|暂缓|修订", title):
+                stage = "方案变动"
+            elif "权益分派实施" in title:
+                stage = "实施公告"
+            else:
+                stage = "预案"
+            rows[url] = (day, {
+                "title": f"【{stage}】{name}（{code}）{title}（披露日 {day}）", "url": url,
+            })
+    return [item for _, item in sorted(rows.values(), key=lambda pair: pair[0], reverse=True)]
 
 
 def watchlist_announcements(codes, today):
@@ -152,34 +205,15 @@ def watchlist_announcements(codes, today):
         members = {code: row for code, row in securities.items() if code.startswith(prefix)}
         if not members:
             continue
-        response = requests.post(
-            f"{CNINFO}/new/hisAnnouncement/query",
-            headers={**_HEADERS, "Referer": f"{CNINFO}/new/index"},
-            data={
-                "stock": ";".join(f"{code},{row['orgId']}" for code, row in members.items()),
-                "pageNum": 1, "pageSize": 50, "column": column, "tabName": "fulltext",
-                "seDate": f"{start}~{today}", "isHLtitle": "false",
-            },
-            timeout=8,
-        )
-        response.raise_for_status()
-        payload = response.json()
-        if "announcements" not in payload:
-            raise ValueError("巨潮资讯未返回公告列表")
-        for row in payload["announcements"] or []:
+        stock = ";".join(f"{code},{row['orgId']}" for code, row in members.items())
+        for day, row, url in _cninfo_rows(start, today, column=column, stock=stock):
             code = row.get("secCode")
             title = plain_text(row.get("announcementTitle") or "")
-            attachment = re.fullmatch(
-                r"finalpage/(\d{4}-\d{2}-\d{2})/\d+\.pdf", row.get("adjunctUrl") or "", re.I
-            )
-            if code not in members or not attachment or not _ANNOUNCEMENT.search(title):
-                continue
-            day = date.fromisoformat(attachment[1])
-            if not start <= day <= today:
+            if code not in members or not _ANNOUNCEMENT.search(title):
                 continue
             name = members[code]["zwjc"]
             items.append((day, {
                 "title": f"{name}（{code}） {title}（披露日 {day}）",
-                "url": urljoin("https://static.cninfo.com.cn/", attachment[0]),
+                "url": url,
             }))
     return [item for _, item in sorted(items, key=lambda row: row[0], reverse=True)]

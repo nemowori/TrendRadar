@@ -370,6 +370,11 @@ def split_content_into_batches(
         if update_info:
             base_footer += f"\n_TrendRadar 发现新版本 *{update_info['remote_version']}*，当前 *{update_info['current_version']}_"
 
+    if format_type == "telegram":
+        # 消息头尾是纯文本，在计算分批大小前转义。正文保留各区块生成的 HTML。
+        base_header = html_escape(base_header)
+        base_footer = html_escape(base_footer)
+
     # 根据 display_mode 选择统计标题
     stats_title = "热点词汇统计" if display_mode == "keyword" else "热点新闻统计"
     stats_header = ""
@@ -473,6 +478,7 @@ def split_content_into_batches(
                 else:
                     word_header = f"📌 {sequence_display} **{word}** : {count} 条\n\n"
             elif format_type == "telegram":
+                word = html_escape(word)
                 if count >= 10:
                     word_header = f"🔥 {sequence_display} {word} : {count} 条\n\n"
                 elif count >= 5:
@@ -714,7 +720,7 @@ def split_content_into_batches(
             if format_type in ("wework", "bark"):
                 source_header = f"**{source_data['source_name']}** ({len(source_data['titles'])} 条):\n\n"
             elif format_type == "telegram":
-                source_header = f"{source_data['source_name']} ({len(source_data['titles'])} 条):\n\n"
+                source_header = f"{html_escape(source_data['source_name'])} ({len(source_data['titles'])} 条):\n\n"
             elif format_type == "ntfy":
                 source_header = f"**{source_data['source_name']}** ({len(source_data['titles'])} 条):\n\n"
             elif format_type == "feishu":
@@ -1046,6 +1052,8 @@ def split_content_into_batches(
                 failed_line = f"  • <font color='red'>{id_value}</font>\n"
             elif format_type == "dingtalk":
                 failed_line = f"  • **{id_value}**\n"
+            elif format_type == "telegram":
+                failed_line = f"  • {html_escape(id_value)}\n"
             else:
                 failed_line = f"  • {id_value}\n"
 
@@ -1169,6 +1177,7 @@ def _process_rss_stats_section(
             else:
                 word_header = f"📌 {sequence_display} **{word}** : {count} 条\n\n"
         elif format_type == "telegram":
+            word = html_escape(word)
             if count >= 10:
                 word_header = f"🔥 {sequence_display} {word} : {count} 条\n\n"
             elif count >= 5:
@@ -1407,7 +1416,7 @@ def _process_rss_new_titles_section(
         if format_type in ("wework", "bark"):
             source_header = f"**{source_name}** ({count} 条):\n\n"
         elif format_type == "telegram":
-            source_header = f"{source_name} ({count} 条):\n\n"
+            source_header = f"{html_escape(source_name)} ({count} 条):\n\n"
         elif format_type == "ntfy":
             source_header = f"**{source_name}** ({count} 条):\n\n"
         elif format_type == "feishu":
@@ -1497,6 +1506,14 @@ def _process_rss_new_titles_section(
     return current_batch, current_batch_has_content, batches
 
 
+def _format_telegram_plain_title(index: int, title: str, url: str) -> str:
+    """保留独立展示区和 RSS 条目的纯文本链接格式。"""
+    line = f"  {index}. {html_escape(title)}"
+    if url:
+        line += f" ({html_escape(url)})"
+    return line
+
+
 def _format_rss_item_line(
     item: Dict,
     index: int,
@@ -1533,12 +1550,9 @@ def _format_rss_item_line(
         if friendly_time:
             item_line += f" <font color='grey'>- {friendly_time}</font>"
     elif format_type == "telegram":
-        if url:
-            item_line = f"  {index}. {title} ({url})"
-        else:
-            item_line = f"  {index}. {title}"
+        item_line = _format_telegram_plain_title(index, title, url)
         if friendly_time:
-            item_line += f" - {friendly_time}"
+            item_line += f" - {html_escape(friendly_time)}"
     else:
         if url:
             item_line = f"  {index}. [{title}]({url})"
@@ -1659,7 +1673,7 @@ def _process_standalone_section(
         if format_type in ("wework", "bark"):
             platform_header = f"**{platform_name}** ({len(items)} 条):\n\n"
         elif format_type == "telegram":
-            platform_header = f"{platform_name} ({len(items)} 条):\n\n"
+            platform_header = f"{html_escape(platform_name)} ({len(items)} 条):\n\n"
         elif format_type == "ntfy":
             platform_header = f"**{platform_name}** ({len(items)} 条):\n\n"
         elif format_type == "feishu":
@@ -1723,7 +1737,7 @@ def _process_standalone_section(
         if format_type in ("wework", "bark"):
             feed_header = f"**{feed_name}** ({len(items)} 条):\n\n"
         elif format_type == "telegram":
-            feed_header = f"{feed_name} ({len(items)} 条):\n\n"
+            feed_header = f"{html_escape(feed_name)} ({len(items)} 条):\n\n"
         elif format_type == "ntfy":
             feed_header = f"**{feed_name}** ({len(items)} 条):\n\n"
         elif format_type == "feishu":
@@ -1844,14 +1858,11 @@ def _format_standalone_platform_item(item: Dict, index: int, format_type: str, r
             item_line += f" {count_display}"
 
     elif format_type == "telegram":
-        if url:
-            item_line = f"  {index}. {title} ({url})"
-        else:
-            item_line = f"  {index}. {title}"
+        item_line = _format_telegram_plain_title(index, title, url)
         if rank_display:
             item_line += f" {rank_display}"
         if time_display:
-            item_line += f" - {time_display}"
+            item_line += f" - {html_escape(time_display)}"
         if count_display:
             item_line += f" {count_display}"
 
@@ -1925,12 +1936,9 @@ def _format_standalone_rss_item(
         if meta_str:
             item_line += f" <font color='grey'>- {meta_str}</font>"
     elif format_type == "telegram":
-        if url:
-            item_line = f"  {index}. {title} ({url})"
-        else:
-            item_line = f"  {index}. {title}"
+        item_line = _format_telegram_plain_title(index, title, url)
         if meta_str:
-            item_line += f" - {meta_str}"
+            item_line += f" - {html_escape(meta_str)}"
     elif format_type == "slack":
         if url:
             item_line = f"  {index}. <{url}|{title}>"

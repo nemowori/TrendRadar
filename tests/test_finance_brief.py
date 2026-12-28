@@ -10,13 +10,24 @@ with patch.dict(os.environ, {"LITELLM_LOCAL_MODEL_COST_MAP": "True"}):
     from trendradar.__main__ import NewsAnalyzer
     from trendradar.economic_calendar import _fed_range, _fed_release_time, nbs_calendar
     from trendradar.finance_brief import BriefHistory
-    from trendradar.finance_sources import oil_prices, quote_item
+    from trendradar.finance_sources import dividend_announcements, oil_prices, quote_item
 
 
 TODAY = date(2026, 11, 10)
 
 
 class BriefHistoryTests(unittest.TestCase):
+    def test_search_excludes_delivered_items_and_keeps_new_figures(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "brief.json"
+            old = {"title": "电池材料报价上涨2%", "url": "https://example.com/battery"}
+            updated = {**old, "title": "电池材料报价上涨3%"}
+            history = BriefHistory(TODAY, path)
+            history.record([{"titles": [old]}], [], None)
+            groups = [{"titles": [old, updated]}, {"titles": [updated]}]
+            self.assertEqual(BriefHistory(TODAY, path).keep_search_groups(groups),
+                             [{"titles": [updated], "count": 1}])
+
     def test_delivery_history_preserves_new_numbers_and_confirmed_updates(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "brief.json"
@@ -78,6 +89,29 @@ class BriefHistoryTests(unittest.TestCase):
 
 
 class FinanceSourceTests(unittest.TestCase):
+    def test_dividend_links_stages_and_disclosure_dates(self):
+        def stock(code, title, attachment):
+            return {"secCode": code, "secName": "示例", "announcementTitle": title, "adjunctUrl": attachment}
+
+        rows = [
+            stock("600001", "权益分派实施公告", "finalpage/2026-11-10/1.PDF"),
+            stock("600002", "权益分派实施更正公告", "finalpage/2026-11-09/2.pdf"),
+            stock("000001", "年度利润分配预案", "finalpage/2026-11-08/3.pdf"),
+            stock("600003", "权益分派实施公告", "finalpage/2026-11-07/4.pdf"),
+            stock("600004", "权益分派实施公告", "finalpage/2026-11-11/5.pdf"),
+            stock("600005", "权益分派实施公告", "https://example.com/6.pdf"),
+            stock("510001", "权益分派实施公告", "finalpage/2026-11-10/7.pdf"),
+        ]
+        response = Mock()
+        response.json.return_value = {"announcements": rows + rows}
+        with patch("trendradar.finance_sources.requests.post", return_value=response):
+            items = dividend_announcements(TODAY)
+        self.assertEqual(len(items), 3)
+        self.assertIn("【实施公告】", items[0]["title"])
+        self.assertIn("【方案变动】", items[1]["title"])
+        self.assertIn("【预案】", items[2]["title"])
+        self.assertTrue(items[0]["url"].startswith("https://static.cninfo.com.cn/"))
+
     def test_eia_blank_holiday_is_not_a_zero_or_shifted_day(self):
         body = """<table><tr><td>2026 Nov- 2 to Nov- 6</td>
                   <td>100.06</td><td></td><td>99.64</td><td></td><td></td></tr></table>"""

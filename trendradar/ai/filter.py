@@ -388,7 +388,7 @@ class AIFilter:
         response: str,
         titles: List[Dict],
         tags: List[Dict],
-    ) -> List[Dict]:
+    ) -> Optional[List[Dict]]:
         """解析分类的 AI 响应
 
         支持两种 JSON 格式：
@@ -396,25 +396,27 @@ class AIFilter:
         - 旧格式（嵌套）: [{"id": 1, "tags": [{"tag_id": 1, "score": 0.9}]}, ...]
 
         每条新闻只保留一个最高分的 tag，杜绝同一条出现在多个标签下。
+        解析失败时返回 None，保留批次重试机会。合法空数组 [] 表示没有匹配。
         """
         json_str = self._extract_json(response)
         if not json_str:
+            reason = "响应为空" if not (response and response.strip()) else "无法从响应中提取 JSON"
+            print(f"[AI筛选] 分类响应解析失败（{reason}）")
             if self.debug:
-                print(f"[AI筛选][DEBUG] 无法从分类响应中提取 JSON，原始响应前 500 字符: {(response or '')[:500]}")
-            return []
+                print(f"[AI筛选][DEBUG] 原始响应前 500 字符: {(response or '')[:500]}")
+            return None
 
         try:
             data = json.loads(json_str)
         except json.JSONDecodeError as e:
+            print(f"[AI筛选] 分类响应 JSON 解析失败: {e}")
             if self.debug:
-                print(f"[AI筛选][DEBUG] 分类响应 JSON 解析失败: {e}")
                 print(f"[AI筛选][DEBUG] 提取的 JSON 文本前 500 字符: {json_str[:500]}")
-            return []
+            return None
 
         if not isinstance(data, list):
-            if self.debug:
-                print(f"[AI筛选][DEBUG] 分类响应顶层不是数组，实际类型: {type(data).__name__}")
-            return []
+            print(f"[AI筛选] 分类响应顶层不是数组，实际类型: {type(data).__name__}")
+            return None
 
         # 构建 id 映射
         title_ids = {t["id"] for t in titles}

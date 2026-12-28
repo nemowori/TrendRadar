@@ -184,9 +184,32 @@ rss:
     - id: "cctv-xwlb"
       name: "央视《新闻联播》"
       url: "https://tv.cctv.com/lm/xwlb/"
+    # 仅在对应的索引源失效时补充报道，保留实际出版方名称。
+    - id: "ft-world-backup"
+      name: "金融时报·世界"
+      url: "https://www.ft.com/world?format=rss"
+      max_items: 15
+      fallback_for: ["reuters-google-news", "ap-google-news", "afp-google-news"]
+    - id: "guardian-world-backup"
+      name: "卫报·国际"
+      url: "https://www.theguardian.com/world/rss"
+      max_items: 15
+      fallback_for: ["ap-google-news", "afp-google-news"]
+    - id: "bbc-asia-backup"
+      name: "BBC·亚洲"
+      url: "https://feeds.bbci.co.uk/news/world/asia/rss.xml"
+      max_items: 12
+      fallback_for: ["nikkei-asia-google-news"]
+    - id: "guardian-energy-backup"
+      name: "卫报·能源"
+      url: "https://www.theguardian.com/business/energy-industry/rss"
+      max_items: 10
+      max_age_days: 3
+      fallback_for: ["platts-google-news"]
 
 finance_brief:
   enabled: true
+  dividend_announcements: true
   watchlist:
     - "600938"  # 中国海油
     - "000651"  # 格力电器

@@ -86,6 +86,7 @@ class NewsAnalyzer:
         # RSS/平台/联网搜索元数据（用于报告头部展示）
         self._rss_source_total = 0
         self._rss_source_failed = 0
+        self._rss_coverage_note = ""
         self._rss_total_count = 0
         self._rss_matched_count = 0
         self._hotlist_total_count = 0
@@ -700,6 +701,15 @@ class NewsAnalyzer:
         if brief:
             now = self.ctx.get_time()
             history = BriefHistory(now.date())
+            # 优先保留精选专题，避免被稍后因条数限制未展示的热榜或 RSS 挤掉。
+            if search_items:
+                search_items = history.keep_search_groups(search_items)
+                if search_new_items:
+                    search_new_items = []
+                    for group in search_items:
+                        new = [item for item in group["titles"] if item.get("is_new")]
+                        if new:
+                            search_new_items.append({**group, "titles": new, "count": len(new)})
             if self.filter_method == "keyword":
                 def keep(title, url):
                     return matches_word_groups(title, word_groups, filter_words, global_filters) and history.keep_news(title, url)
@@ -720,14 +730,23 @@ class NewsAnalyzer:
                     )
                     rss_new_items = None
 
-            watchlist = self.ctx.config["FINANCE_BRIEF"].get("watchlist", [])
+            settings = self.ctx.config["FINANCE_BRIEF"]
+            watchlist = settings.get("watchlist", [])
             standalone_data = {
                 "platforms": [
                     *((standalone_data or {}).get("platforms", [])),
-                    *finance_sections(now, schedule.period_key, watchlist, history),
+                    *finance_sections(
+                        now, schedule.period_key, watchlist, history,
+                        include_dividends=settings.get("dividend_announcements", False),
+                    ),
                 ],
                 "rss_feeds": (standalone_data or {}).get("rss_feeds", []),
             }
+            if self._rss_coverage_note:
+                standalone_data["platforms"].append({
+                    "id": "rss-coverage", "name": "本次采集说明",
+                    "items": [{"title": self._rss_coverage_note, "url": ""}],
+                })
 
         # 根据筛选策略选择数据处理方式
         if self.filter_method == "ai" and (data_source or rss_items):
@@ -1003,7 +1022,8 @@ class NewsAnalyzer:
                     scheduler.record_execution(schedule.period_key, "push", date_str)
                 if brief and results.get("dingtalk"):
                     try:
-                        BriefHistory(self.ctx.get_time().date()).record(stats, rss_items, standalone_data)
+                        delivered = [*stats, *(search_items or [])]
+                        BriefHistory(self.ctx.get_time().date()).record(delivered, rss_items, standalone_data)
                     except OSError as error:
                         print(f"[分时简报] 已发送，事件记录写入失败：{type(error).__name__}")
 
@@ -1150,6 +1170,7 @@ class NewsAnalyzer:
                     max_items=feed_config.get("max_items", 50),
                     enabled=feed_config.get("enabled", True),
                     max_age_days=max_age_days,  # None=使用全局，0=禁用，>0=覆盖
+                    fallback_for=tuple(feed_config.get("fallback_for") or ()),
                 )
                 if feed.id and feed.url and feed.enabled:
                     feeds.append(feed)
@@ -1183,8 +1204,17 @@ class NewsAnalyzer:
             # 抓取数据
             rss_data = fetcher.fetch_all()
 
-            self._rss_source_total = len(feeds)
+            self._rss_source_total = len(rss_data.id_to_name)
             self._rss_source_failed = len(rss_data.failed_ids)
+            missing = [
+                feed.name.split("（")[0] for feed in feeds
+                if not feed.fallback_for and not rss_data.items.get(feed.id)
+            ]
+            backups = [feed.name for feed in feeds if feed.fallback_for and rss_data.items.get(feed.id)]
+            if missing:
+                self._rss_coverage_note = "本轮未抓到：" + "、".join(missing)
+                if backups:
+                    self._rss_coverage_note += "。已补采：" + "、".join(backups)
 
             # 保存到存储后端
             if self.storage_manager.save_rss_data(rss_data):

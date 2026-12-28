@@ -13,12 +13,12 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from .economic_calendar import FOMC_SCHEDULE, NBS_SCHEDULE, fed_calendar, nbs_calendar
 from .finance_sources import (
     BRENT, CN_BOND, US_BOND_PAGE, WTI,
-    china_yields, oil_prices, quote_item, us_yields, watchlist_announcements,
+    china_yields, dividend_announcements, oil_prices, quote_item, us_yields, watchlist_announcements,
 )
 
 
 BRIEF_PERIODS = {"morning", "midday", "after_market"}
-_OFFICIAL_SECTIONS = {"economic-results", "watchlist-announcements"}
+_OFFICIAL_SECTIONS = {"economic-results", "watchlist-announcements", "dividend-announcements"}
 _SOURCE_SUFFIX = re.compile(r"\s+-\s+(?:Reuters|CNBC|BBC(?: News)?|Financial Times|央视网|中国新闻网|中新网)$", re.I)
 _PROGRESS = (
     re.compile(r"正式|官方|确认|公告|confirmed|official", re.I),
@@ -111,6 +111,18 @@ class BriefHistory:
                 unique[key] = item
         return list(unique.values())
 
+    def keep_search_groups(self, groups):
+        """同一篇搜索报道跨专题、跨时段只展示一次，保留带新数字的后续报道。"""
+        filtered = []
+        for group in groups or []:
+            titles = [
+                item for item in group["titles"]
+                if self.keep_news(item["title"], item.get("url") or "")
+            ]
+            if titles:
+                filtered.append({**group, "titles": titles, "count": len(titles)})
+        return filtered
+
     def record(self, stats, rss_stats, standalone):
         def row(section, item):
             return {"date": self.today.isoformat(), "section": section, "title": item["title"], "url": item.get("url") or ""}
@@ -134,7 +146,7 @@ class BriefHistory:
         temporary.replace(self.path)
 
 
-def finance_sections(now, period, watchlist, history):
+def finance_sections(now, period, watchlist, history, *, include_dividends=False):
     today = now.date()
     quotes = (
         ("中国10年期国债收益率", CN_BOND, china_yields, True),
@@ -142,11 +154,12 @@ def finance_sections(now, period, watchlist, history):
         ("布伦特原油现货", BRENT, lambda day: oil_prices(BRENT, day), False),
         ("WTI 原油现货", WTI, lambda day: oil_prices(WTI, day), False),
     )
-    with ThreadPoolExecutor(max_workers=7) as executor:
+    with ThreadPoolExecutor(max_workers=8) as executor:
         quote_jobs = [executor.submit(fetch, today) for _, _, fetch, _ in quotes]
         nbs_job = executor.submit(nbs_calendar, today, period)
         fed_job = executor.submit(fed_calendar, now, period)
         watchlist_job = executor.submit(watchlist_announcements, watchlist, today) if watchlist else None
+        dividend_job = executor.submit(dividend_announcements, today) if include_dividends else None
         macro = []
         for (name, url, _, is_yield), future in zip(quotes, quote_jobs):
             try:
@@ -154,6 +167,7 @@ def finance_sections(now, period, watchlist, history):
             except (OSError, ValueError, KeyError, TypeError) as error:
                 print(f"[宏观行情] {name}查询失败：{type(error).__name__}")
                 macro.append({"title": f"{name} 日度数据暂缺", "url": url})
+        print(f"[宏观行情] 有效日度数据 {sum('暂缺' not in item['title'] for item in macro)}/{len(quotes)}")
         upcoming, results = [], []
         for name, url, future in (("国家统计局", NBS_SCHEDULE, nbs_job), ("美联储", FOMC_SCHEDULE, fed_job)):
             try:
@@ -172,13 +186,27 @@ def finance_sections(now, period, watchlist, history):
         results = history.keep_official("economic-results", results)
         if results:
             sections.append({"id": "economic-results", "name": "经济数据与利率决议", "items": results})
+        watchlist_urls = set()
         if watchlist_job:
             try:
-                announcements = history.keep_official("watchlist-announcements", watchlist_job.result())[:8]
+                watchlist_rows = watchlist_job.result()
+                watchlist_urls = {item["url"] for item in watchlist_rows}
+                announcements = history.keep_official("watchlist-announcements", watchlist_rows)[:8]
+                print(f"[自选公告] 跟踪 {len(watchlist)} 家，本期展示 {len(announcements)} 条")
                 if not announcements:
                     announcements = [{"title": "本时段暂无新增重点公告", "url": ""}]
             except (OSError, ValueError, KeyError, TypeError) as error:
                 print(f"[自选公告] 查询失败：{type(error).__name__}")
                 announcements = [{"title": "巨潮资讯公告查询暂时不可用", "url": ""}]
             sections.append({"id": "watchlist-announcements", "name": "自选公告", "items": announcements})
+        if dividend_job:
+            try:
+                rows = [item for item in dividend_job.result() if item["url"] not in watchlist_urls]
+                dividends = history.keep_official("dividend-announcements", rows)[:3]
+                print(f"[分派公告] 巨潮近三天符合条件 {len(rows)} 条，本期展示 {len(dividends)} 条")
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                print(f"[分派公告] 查询失败：{type(error).__name__}")
+                dividends = [{"title": "巨潮资讯分派公告本次查询失败", "url": ""}]
+            if dividends:
+                sections.append({"id": "dividend-announcements", "name": "沪深分派公告（巨潮资讯·节选）", "items": dividends})
     return sections

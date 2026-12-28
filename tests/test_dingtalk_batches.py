@@ -42,3 +42,19 @@ class DingTalkBatchTests(unittest.TestCase):
                 batch_size=1000, split_content_func=splitter,
             ))
         post.assert_not_called()
+
+    def test_non_converging_report_is_packed_without_losing_lines(self):
+        # 固定版面会让调整预算后的分批仍然超限。
+        rows = [f'第{i}条 "锂电" [公告](https://example.com/{i}/' + "x" * 350 + ")\n" for i in range(32)]
+        reply = Mock(status_code=200)
+        reply.json.return_value = {"errcode": 0}
+        with patch("trendradar.notification.senders.requests.post", return_value=reply) as post:
+            self.assertTrue(send_to_dingtalk(
+                "https://example.com", {}, "收盘简报", batch_size=1100, batch_interval=0,
+                split_content_func=Mock(return_value=["".join(rows)]),
+            ))
+        bodies = [call.kwargs["data"] for call in post.call_args_list]
+        self.assertGreater(len(bodies), 9)
+        self.assertLessEqual(max(map(len, bodies)), 1100)
+        messages = [json.loads(body)["markdown"]["text"] for body in bodies]
+        self.assertEqual("".join(message.split("\n\n", 1)[1] for message in messages), "".join(rows))

@@ -29,7 +29,7 @@ from urllib.parse import urlparse
 
 import requests
 
-from .batch import add_batch_headers, get_max_batch_header_size
+from .batch import add_batch_headers, get_batch_header, get_max_batch_header_size
 from .formatters import convert_markdown_to_mrkdwn, strip_markdown
 
 
@@ -239,6 +239,33 @@ def send_to_feishu(
     return True
 
 
+def _pack_dingtalk_lines(batches, encode_request, batch_size):
+    """在原始行边界重新分批，预算包括 JSON 转义、标题和最终批次编号。"""
+    # 每行最多占一批。以此上界预留编号，避免 9 → 10 批时再次溢出。
+    line_count = sum(len(batch.splitlines()) for batch in batches)
+    reserve = get_batch_header("dingtalk", line_count, line_count)
+    budget = batch_size - len(encode_request(reserve))
+    overhead = len(encode_request(""))
+    parts = []
+    for batch in batches:
+        lines = []
+        used = 0
+        for line in batch.splitlines(keepends=True):
+            size = len(encode_request(line)) - overhead
+            if size > budget:
+                # 单行链接不可安全拆开。整份预检失败时，不发送残缺的前几批。
+                return []
+            if used + size > budget:
+                parts.append("".join(lines))
+                lines = []
+                used = 0
+            lines.append(line)
+            used += size
+        if lines:
+            parts.append("".join(lines))
+    return parts
+
+
 def send_to_dingtalk(
     webhook_url: str,
     report_data: Dict,
@@ -301,18 +328,19 @@ def send_to_dingtalk(
         payload = {"msgtype": "markdown", "markdown": {"title": title, "text": content}}
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
-    # JSON 转义后的换行和引号占额外字节，发送前以实际请求体为准。
+    # 优先保留报告的分组、页头和页尾。超限时先按实际差额调整一次版面。
     header_reserve = get_max_batch_header_size("dingtalk")
     text_budget = batch_size - len(encode_request(""))
-    for _ in range(4):
-        if text_budget <= header_reserve:
-            print(f"{log_prefix}消息字节预算过小 [{report_type}]")
-            return False
-        batches = split_content_func(
+    if text_budget <= header_reserve:
+        print(f"{log_prefix}消息字节预算过小 [{report_type}]")
+        return False
+
+    def render(budget):
+        return split_content_func(
             report_data,
             "dingtalk",
             update_info,
-            max_bytes=text_budget - header_reserve,
+            max_bytes=budget - header_reserve,
             mode=mode,
             rss_items=rss_items,
             rss_new_items=rss_new_items,
@@ -324,14 +352,26 @@ def send_to_dingtalk(
             search_new_items=search_new_items,
             show_search_snippet=show_search_snippet,
         )
-        batches = add_batch_headers(batches, "dingtalk", text_budget)
-        request_bodies = [encode_request(content) for content in batches]
-        excess = max(map(len, request_bodies), default=0) - batch_size
-        if excess <= 0:
-            break
-        text_budget -= excess
-    else:
-        print(f"{log_prefix}分批后的请求体仍超过 {batch_size} 字节 [{report_type}]")
+
+    def encode_batches(parts):
+        if len(parts) == 1:
+            return [encode_request(parts[0])]
+        return [
+            encode_request(get_batch_header("dingtalk", i, len(parts)) + part)
+            for i, part in enumerate(parts, 1)
+        ]
+
+    batches = render(text_budget)
+    request_bodies = encode_batches(batches)
+    excess = max(map(len, request_bodies), default=0) - batch_size
+    if 0 < excess < text_budget - header_reserve:
+        batches = render(text_budget - excess)
+        request_bodies = encode_batches(batches)
+    if any(len(body) > batch_size for body in request_bodies):
+        batches = _pack_dingtalk_lines(batches, encode_request, batch_size)
+        request_bodies = encode_batches(batches)
+    if not request_bodies or any(len(body) > batch_size for body in request_bodies):
+        print(f"{log_prefix}分批预检失败，内容为空或单行超过 {batch_size} 字节 [{report_type}]")
         return False
 
     batch_count = len(request_bodies)
@@ -364,7 +404,8 @@ def send_to_dingtalk(
                 )
                 return False
         except Exception as e:
-            print(f"{log_prefix}第 {i}/{batch_count} 批次发送出错 [{report_type}]：{e}")
+            # 网络异常文本可能带有完整 Webhook。
+            print(f"{log_prefix}第 {i}/{batch_count} 批次发送出错 [{report_type}]：{type(e).__name__}")
             return False
 
     print(f"{log_prefix}所有 {batch_count} 批次发送完成 [{report_type}]")
@@ -632,6 +673,20 @@ def send_to_telegram(
     return True
 
 
+def create_email_message(
+    from_email: str, to_email: str, reply_to: Optional[str] = None,
+) -> MIMEMultipart:
+    """主程序和 MCP 共用邮件地址头，SMTP 登录身份不参与发件人设置。"""
+    msg = MIMEMultipart("alternative")
+    msg["From"] = formataddr(("TrendRadar", from_email))
+    msg["To"] = ", ".join(addr.strip() for addr in to_email.split(","))
+    if reply_to:
+        if "\r" in reply_to or "\n" in reply_to:
+            raise ValueError("Reply-To 不能包含换行符")
+        msg["Reply-To"] = reply_to
+    return msg
+
+
 def send_to_email(
     from_email: str,
     password: str,
@@ -641,6 +696,8 @@ def send_to_email(
     custom_smtp_server: Optional[str] = None,
     custom_smtp_port: Optional[int] = None,
     *,
+    smtp_username: Optional[str] = None,
+    reply_to: Optional[str] = None,
     get_time_func: Callable = None,
 ) -> bool:
     """
@@ -654,6 +711,8 @@ def send_to_email(
         html_file_path: HTML 报告文件路径
         custom_smtp_server: 自定义 SMTP 服务器（可选）
         custom_smtp_port: 自定义 SMTP 端口（可选）
+        smtp_username: SMTP 登录用户名（可选，默认使用发件人邮箱）
+        reply_to: 回复地址（可选）
         get_time_func: 获取当前时间的函数
 
     Returns:
@@ -704,18 +763,7 @@ def send_to_email(
             smtp_port = 587
             use_tls = True
 
-        msg = MIMEMultipart("alternative")
-
-        # 严格按照 RFC 标准设置 From header
-        sender_name = "TrendRadar"
-        msg["From"] = formataddr((sender_name, from_email))
-
-        # 设置收件人
-        recipients = [addr.strip() for addr in to_email.split(",")]
-        if len(recipients) == 1:
-            msg["To"] = recipients[0]
-        else:
-            msg["To"] = ", ".join(recipients)
+        msg = create_email_message(from_email, to_email, reply_to)
 
         # 设置邮件主题
         now = get_time_func() if get_time_func else datetime.now()
@@ -761,7 +809,7 @@ TrendRadar 热点分析报告
                 server.ehlo()
 
             # 登录
-            server.login(from_email, password)
+            server.login(smtp_username or from_email, password)
 
             # 发送邮件
             server.send_message(msg)
@@ -775,8 +823,7 @@ TrendRadar 热点分析报告
             return False
 
     except smtplib.SMTPAuthenticationError as e:
-        print("邮件发送失败：认证错误，请检查邮箱和密码/授权码")
-        print(f"详细错误: {str(e)}")
+        print(f"邮件发送失败：SMTP 认证错误（{e.smtp_code}），请检查登录用户名和密码或授权码")
         return False
     except smtplib.SMTPRecipientsRefused as e:
         print(f"邮件发送失败：收件人地址被拒绝 {e}")

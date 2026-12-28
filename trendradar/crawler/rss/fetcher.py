@@ -8,7 +8,9 @@ RSS 抓取器
 import time
 import random
 from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
 from typing import List, Dict, Optional, Tuple
+from urllib.parse import urlsplit
 
 import requests
 
@@ -26,6 +28,19 @@ class RSSFeedConfig:
     max_items: int = 0          # 最大条目数（0=不限制）
     enabled: bool = True        # 是否启用
     max_age_days: Optional[int] = None  # 文章最大年龄（天），覆盖全局设置；None=使用全局，0=禁用过滤
+    fallback_for: Tuple[str, ...] = ()  # 任一指定源失效时，使用本源独立补充
+
+
+def _retry_delay(value: Optional[str]) -> float:
+    """Retry-After 可为秒数或 HTTP 日期，无有效提示时短暂退避。"""
+    if value:
+        if value.strip().isdigit():
+            return float(value)
+        try:
+            return max(0, parsedate_to_datetime(value).timestamp() - time.time())
+        except (TypeError, ValueError, OverflowError):
+            pass
+    return random.uniform(2, 4)
 
 
 class RSSFetcher:
@@ -66,6 +81,7 @@ class RSSFetcher:
 
         self.parser = RSSParser()
         self.session = self._create_session()
+        self._retry_at = {}
 
     def _create_session(self) -> requests.Session:
         """创建请求会话"""
@@ -95,7 +111,10 @@ class RSSFetcher:
             (条目列表, 错误信息) 元组
         """
         try:
-            # 瞬时请求故障只额外尝试一次，不增加等待。
+            host = urlsplit(feed.url).hostname
+            if self._retry_at.get(host, 0) > time.monotonic():
+                print(f"[RSS] {feed.name}: 同站点仍处于限流等待期")
+                return [], "站点限流中"
             for attempt in range(2):
                 try:
                     response = self.session.get(feed.url, timeout=self.timeout)
@@ -103,6 +122,15 @@ class RSSFetcher:
                     break
                 except requests.RequestException as e:
                     error_response = e.response
+                    if error_response is not None and error_response.status_code == 429:
+                        delay = _retry_delay(error_response.headers.get("Retry-After"))
+                        self._retry_at[host] = time.monotonic() + delay
+                        # 长等待交给后续采集，避免拖延整份简报。
+                        if attempt or delay > 12:
+                            raise
+                        print(f"[RSS] {feed.name}: 限流，等待 {delay:.1f} 秒后重试一次")
+                        time.sleep(delay)
+                        continue
                     retryable = isinstance(e, (requests.Timeout, requests.ConnectionError)) and not isinstance(
                         e, requests.exceptions.SSLError
                     )
@@ -192,9 +220,16 @@ class RSSFetcher:
 
         print(f"[RSS] 开始抓取 {len(self.feeds)} 个 RSS 源...")
 
-        for i, feed in enumerate(self.feeds):
+        primary = [feed for feed in self.feeds if not feed.fallback_for]
+        backups = [feed for feed in self.feeds if feed.fallback_for]
+        unavailable = set()
+        for feed in primary + backups:
+            if feed.fallback_for:
+                if unavailable.isdisjoint(feed.fallback_for):
+                    continue
+                print(f"[RSS] 启用备用来源：{feed.name}")
             # 请求间隔（带随机波动）
-            if i > 0:
+            if id_to_name:
                 interval = self.request_interval / 1000
                 jitter = random.uniform(-0.2, 0.2) * interval
                 time.sleep(interval + jitter)
@@ -202,6 +237,8 @@ class RSSFetcher:
             items, error = self.fetch_feed(feed)
 
             id_to_name[feed.id] = feed.name
+            if not items:
+                unavailable.add(feed.id)
 
             if error:
                 failed_ids.append(feed.id)
@@ -270,6 +307,7 @@ class RSSFetcher:
                 max_items=feed_config.get("max_items", 0),  # 0=不限制
                 enabled=feed_config.get("enabled", True),
                 max_age_days=max_age_days,  # None=使用全局，0=禁用，>0=覆盖
+                fallback_for=tuple(feed_config.get("fallback_for") or ()),
             )
             if feed.id and feed.url:
                 feeds.append(feed)

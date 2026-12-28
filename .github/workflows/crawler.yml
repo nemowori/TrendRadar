@@ -58,6 +58,7 @@ jobs:
 
       - name: Restore collected news and push state
         id: news-cache
+        if: inputs.send_now != true
         uses: actions/cache/restore@v4
         with:
           path: output
@@ -71,6 +72,7 @@ jobs:
           python-version: "3.12"
 
       - name: Restore durable delivery ledger
+        if: inputs.send_now != true
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -95,8 +97,9 @@ jobs:
         run: uv sync --frozen --no-dev
 
       - name: Verify upgrade environment
-        if: github.event_name == 'workflow_dispatch' && inputs.check_only
+        if: github.event_name == 'workflow_dispatch' && (inputs.check_only || inputs.send_now)
         env:
+          LITELLM_LOCAL_MODEL_COST_MAP: "True"
           DINGTALK_WEBHOOK_URL: ${{ secrets.DINGTALK_WEBHOOK_URL }}
           AI_API_KEY: ${{ secrets.AI_API_KEY }}
         run: |
@@ -110,9 +113,18 @@ jobs:
           assert __version__ == Path('version').read_text().strip()
           assert config['DINGTALK_WEBHOOK_URL'], 'Missing DingTalk credential'
           assert config['AI']['API_KEY'], 'Missing AI credential'
+          assert config['WEB_SEARCH']['PROVIDERS']['deepseek']['api_key'], 'Missing search credential'
           print(f'Version {__version__}, dependencies and existing credentials verified')
           PY
+
+      - name: Check finance and delivery regressions
+        if: github.event_name == 'workflow_dispatch' && (inputs.check_only || inputs.send_now)
+        env:
+          LITELLM_LOCAL_MODEL_COST_MAP: "True"
+        run: |
           uv run python -m unittest discover -s tests -p test_finance_brief.py
+          uv run python -m unittest discover -s tests -p test_finance_rss.py
+          uv run python -m unittest discover -s tests -p test_delivery_guard.py
           uv run python -m unittest discover -s tests -p test_dingtalk_batches.py
           uv run python -m unittest discover -s tests -p test_web_search.py
 
@@ -128,22 +140,26 @@ jobs:
         if: steps.delivery.outputs.run == 'true' && github.event_name == 'workflow_dispatch' && inputs.send_now
         run: |
           uv run python - <<'PY'
+          import json
+          from datetime import datetime, timedelta
           from pathlib import Path
+          from zoneinfo import ZoneInfo
           import yaml
-          path = Path("config/config.yaml")
+          # Exercise the same finance, search, AI and push checks as a normal brief, in this job only.
+          now = datetime.now(ZoneInfo("Asia/Shanghai"))
+          key = "morning" if now.hour < 11 else "midday" if now.hour < 15 else "after_market"
+          path = Path("config/timeline.yaml")
           config = yaml.safe_load(path.read_text(encoding="utf-8"))
-          config["schedule"]["enabled"] = False
-          config["report"]["mode"] = "current"
+          custom = config["custom"]
+          slot = custom["periods"][key]
+          slot["name"] = "【测试】" + slot["name"]
+          slot["start"] = (now - timedelta(hours=1)).strftime("%H:%M")
+          slot["end"] = (now + timedelta(hours=1)).strftime("%H:%M")
+          custom["day_plans"]["everyday"]["periods"] = [key]
           path.write_text(yaml.safe_dump(config, allow_unicode=True, sort_keys=False), encoding="utf-8")
+          expected = {"date": now.date().isoformat(), "period": key}
+          Path(".delivery-state/expected.json").write_text(json.dumps(expected), encoding="utf-8")
           PY
-
-      - name: Test DingTalk delivery
-        if: steps.delivery.outputs.run == 'true' && github.event_name == 'workflow_dispatch' && inputs.send_now
-        env:
-          DINGTALK_WEBHOOK_URL: ${{ secrets.DINGTALK_WEBHOOK_URL }}
-        run: |
-          test -n "$DINGTALK_WEBHOOK_URL" || { echo "::error::请先配置 DINGTALK_WEBHOOK_URL"; exit 1; }
-          uv run python -m trendradar --test-notification
 
       - name: Run crawler
         id: crawler
@@ -160,7 +176,7 @@ jobs:
 
       - name: Snapshot successful delivery records
         id: ledger
-        if: always() && steps.delivery.outcome == 'success'
+        if: always() && inputs.send_now != true && steps.delivery.outcome == 'success'
         run: uv run python scripts/delivery_guard.py snapshot
 
       - name: Persist delivery ledger independently of cache
@@ -176,7 +192,7 @@ jobs:
           if-no-files-found: error
 
       - name: Save collected news and push state
-        if: always() && steps.crawler.outcome != 'skipped' && steps.delivery.outputs.run == 'true'
+        if: always() && inputs.send_now != true && steps.crawler.outcome != 'skipped' && steps.delivery.outputs.run == 'true'
         uses: actions/cache/save@v4
         with:
           path: output
